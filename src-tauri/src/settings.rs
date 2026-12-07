@@ -8,6 +8,7 @@
 
 use crate::graphics::RenderMode;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -138,6 +139,10 @@ pub struct Settings {
     pub effects: Effects,
     /// Output device chosen by the user; `None` lets CJC Tune decide.
     pub output_device: Option<String>,
+    /// Output device chosen per physical machine (keyed by [`machine_key`]),
+    /// so portable installs (e.g. Linux To Go) keep one preference per PC.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_devices: BTreeMap<String, String>,
     /// Window and rendering behaviour (not audio).
     pub ui: UiSettings,
     /// The last "Custom" sound, so picking Custom again after trying a preset
@@ -154,6 +159,37 @@ impl Settings {
             eq: self.eq,
             effects: self.effects.clone(),
         }
+    }
+
+    /// Preferred output device for `machine`, falling back to the legacy
+    /// single-machine `output_device` field when this PC has no entry yet.
+    pub fn output_for_machine(&self, machine: &str) -> Option<String> {
+        if !machine.is_empty() {
+            if let Some(dev) = self.output_devices.get(machine) {
+                if !dev.is_empty() {
+                    return Some(dev.clone());
+                }
+            }
+        }
+        self.output_device.clone().filter(|d| !d.is_empty())
+    }
+
+    /// Remember (or clear) the preferred output device for `machine`.
+    /// Also mirrors into `output_device` for backwards compatibility with older
+    /// versions reading the same `settings.json`.
+    pub fn set_output_for_machine(&mut self, machine: &str, sink: Option<String>) {
+        let sink = sink.filter(|s| !s.is_empty());
+        if !machine.is_empty() {
+            match &sink {
+                Some(s) => {
+                    self.output_devices.insert(machine.to_string(), s.clone());
+                }
+                None => {
+                    self.output_devices.remove(machine);
+                }
+            }
+        }
+        self.output_device = sink;
     }
 
     /// Save the current sound under `name` (replacing one with that name) and
@@ -258,6 +294,7 @@ impl Default for Settings {
             eq: [0.0; 10],
             effects: Effects::default(),
             output_device: None,
+            output_devices: BTreeMap::new(),
             ui: UiSettings::default(),
             custom: None,
             user_presets: Vec::new(),
@@ -285,6 +322,11 @@ impl Settings {
             self.effects.set(name, value);
         }
         self.output_device = self.output_device.filter(|d| !d.is_empty());
+        self.output_devices = std::mem::take(&mut self.output_devices)
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+            .take(32)
+            .collect();
         self.custom = self.custom.map(Sound::sanitized);
         let mut seen = std::collections::HashSet::new();
         self.user_presets = std::mem::take(&mut self.user_presets)
@@ -361,6 +403,7 @@ pub fn export_json(settings: &Settings) -> String {
         version: EXPORT_VERSION,
         settings: Settings {
             output_device: None,
+            output_devices: BTreeMap::new(),
             ..settings.clone()
         },
     };
@@ -380,6 +423,7 @@ pub fn import_json(text: &str) -> Result<Settings, String> {
     }
     Ok(Settings {
         output_device: None,
+        output_devices: BTreeMap::new(),
         ..file.settings.sanitized()
     })
 }
@@ -541,6 +585,170 @@ pub fn adopt_legacy(target: &Path, legacy: &Path) -> bool {
             log::warn!("Could not carry the legacy settings over: {e}");
             false
         }
+    }
+}
+
+/// Stable per-machine key so portable OS installs (e.g. Linux To Go booting
+/// the same disk on different PCs) remember one preferred output device per PC.
+///
+/// Built from hardware identifiers readable without root (built-in PCI network
+/// MACs + CPU model + non-placeholder DMI strings), falling back to
+/// `/etc/machine-id` or hostname when none of those exist.
+pub fn machine_key() -> String {
+    let nics = pci_nic_macs();
+    let cpu = cpu_model_name();
+    let dmi = dmi_hardware_tokens();
+    let dmi_refs: Vec<&str> = dmi.iter().map(String::as_str).collect();
+    let fallback = read_trimmed("/etc/machine-id").or_else(|| read_trimmed("/etc/hostname"));
+    machine_key_from(&nics, cpu.as_deref(), &dmi_refs, fallback.as_deref())
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn pci_nic_macs() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut macs = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(device) = std::fs::canonicalize(dir.join("device")) else {
+            continue;
+        };
+        let dev_str = device.to_string_lossy();
+        // Only built-in PCI network controllers — ignore USB dongles and virtual links.
+        if !dev_str.contains("/pci") || dev_str.contains("/usb") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(dir.join("address")) else {
+            continue;
+        };
+        let hex: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex.len() == 12 && hex != "000000000000" {
+            macs.push(hex);
+        }
+    }
+    macs.sort();
+    macs.dedup();
+    macs
+}
+
+fn cpu_model_name() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("model name") {
+            let v = v.trim();
+            (!v.is_empty()).then(|| v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn dmi_hardware_tokens() -> Vec<String> {
+    let mut out = Vec::new();
+    for file in [
+        "/sys/class/dmi/id/board_vendor",
+        "/sys/class/dmi/id/board_name",
+        "/sys/class/dmi/id/product_name",
+    ] {
+        if let Some(val) = read_trimmed(file) {
+            if !is_dmi_placeholder(&val) {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+fn is_dmi_placeholder(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.contains("default string")
+        || low.contains("to be filled")
+        || low.contains("not specified")
+        || low.contains("system product name")
+        || low == "none"
+        || low == "o.e.m."
+        || low == "oem"
+}
+
+fn slugify(s: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+fn machine_key_from(
+    nics: &[String],
+    cpu: Option<&str>,
+    dmi: &[&str],
+    fallback: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(c) = cpu {
+        let cleaned = c
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("(tm)", "")
+            .replace("with Radeon Graphics", "");
+        let slug = slugify(&cleaned, 32);
+        if !slug.is_empty() {
+            parts.push(slug);
+        }
+    }
+    if let Some(first_nic) = nics.first() {
+        let slug = slugify(first_nic, 16);
+        if !slug.is_empty() {
+            parts.push(slug);
+        }
+    } else {
+        for item in dmi {
+            if !is_dmi_placeholder(item) {
+                let slug = slugify(item, 20);
+                if !slug.is_empty() && !parts.contains(&slug) {
+                    parts.push(slug);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(fb) = fallback {
+            let slug = slugify(fb, 32);
+            if !slug.is_empty() {
+                parts.push(slug);
+            }
+        }
+    }
+    let joined = parts.join("-");
+    let trimmed = slugify(&joined, 64);
+    if trimmed.is_empty() {
+        "default".into()
+    } else {
+        trimmed
     }
 }
 
@@ -803,5 +1011,63 @@ mod export_tests {
         );
         assert_eq!(back.user_presets[0].sound.eq[1], 3.0);
         assert_eq!(back.user_presets[1].sound.eq[2], 12.0, "clamped");
+    }
+
+    #[test]
+    fn output_devices_are_remembered_per_machine_and_migrate_legacy() {
+        let mut s = Settings {
+            output_device: Some("alsa_output.legacy".into()),
+            ..Settings::default()
+        };
+        // First time on PC A: falls back to legacy output_device.
+        assert_eq!(s.output_for_machine("pc-a").as_deref(), Some("alsa_output.legacy"));
+
+        // Pick Jieli Composite on PC A and Jieli Audio Device on PC B.
+        s.set_output_for_machine("pc-a", Some("alsa_output.jieli_composite".into()));
+        s.set_output_for_machine("pc-b", Some("alsa_output.jieli_audio".into()));
+
+        assert_eq!(
+            s.output_for_machine("pc-a").as_deref(),
+            Some("alsa_output.jieli_composite")
+        );
+        assert_eq!(
+            s.output_for_machine("pc-b").as_deref(),
+            Some("alsa_output.jieli_audio")
+        );
+
+        // Clearing PC B to Automatic leaves PC A untouched.
+        s.set_output_for_machine("pc-b", None);
+        assert_eq!(
+            s.output_for_machine("pc-a").as_deref(),
+            Some("alsa_output.jieli_composite")
+        );
+        assert_eq!(s.output_for_machine("pc-b"), None);
+
+        // Export/import never leaks per-machine device names.
+        let round = import_json(&export_json(&s)).unwrap();
+        assert!(round.output_devices.is_empty());
+        assert_eq!(round.output_device, None);
+    }
+
+    #[test]
+    fn machine_key_distinguishes_linux_to_go_pcs_and_skips_placeholders() {
+        let work_pc = machine_key_from(
+            &["00e04cc3046d".into()],
+            Some("AMD Ryzen 7 5700G with Radeon Graphics"),
+            &["Default string", "Default string"],
+            Some("same-machine-id"),
+        );
+        let home_pc = machine_key_from(
+            &["aabbccddeeff".into()],
+            Some("Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz"),
+            &["ASUSTeK", "PRIME H310M-E"],
+            Some("same-machine-id"),
+        );
+        assert_ne!(work_pc, home_pc);
+        assert!(work_pc.contains("ryzen-7-5700g"));
+        assert!(work_pc.contains("00e04cc3046d"));
+        assert!(home_pc.contains("i5-9400f"));
+        assert!(home_pc.contains("aabbccddeeff"));
+        assert!(!machine_key().is_empty());
     }
 }

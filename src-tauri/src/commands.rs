@@ -263,6 +263,7 @@ pub(crate) async fn import_settings(
     let mut imported = settings::import_json(&text)?;
     let before = state.settings.get().unwrap_or_default();
     imported.output_device = before.output_device;
+    imported.output_devices = before.output_devices;
     // Same rule as changing the option by hand: a new rendering choice gets
     // a fresh try on the GPU.
     if imported.ui.render_mode != before.ui.render_mode {
@@ -308,7 +309,10 @@ pub(crate) fn set_output_device(
     sink: Option<String>,
 ) -> Result<(), String> {
     let sink = sink.filter(|s| !s.is_empty());
-    state.settings.update(|s| s.output_device = sink.clone());
+    let machine = settings::machine_key();
+    state
+        .settings
+        .update(|s| s.set_output_for_machine(&machine, sink.clone()));
     state.audio.set_output(sink);
     Ok(())
 }

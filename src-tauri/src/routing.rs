@@ -360,6 +360,9 @@ struct Session {
     output: String,
     /// Device the user chose, in CJC Tune or in the system sound settings.
     preferred: Option<String>,
+    /// Output device we fell back from after it disconnected, so we switch
+    /// back automatically if it reconnects before the user picks another.
+    fallback_from: Option<String>,
     /// The system default before CJC Tune took over.
     original_default: Option<String>,
     devices: Vec<AudioSink>,
@@ -417,6 +420,7 @@ impl Session {
             playback: None,
             output: String::new(),
             preferred,
+            fallback_from: None,
             original_default: None,
             devices: Vec::new(),
             reasserts: Vec::new(),
@@ -469,6 +473,7 @@ impl Session {
         self.output = choose_output(
             &sinks,
             self.preferred.as_deref(),
+            self.fallback_from.as_deref(),
             None,
             self.original_default.as_deref(),
         )
@@ -1019,6 +1024,7 @@ impl Session {
                             sink.as_deref().unwrap_or("automatic")
                         );
                         self.preferred = sink;
+                        self.fallback_from = None;
                         if let Err(e) = self.reconcile() {
                             return End::Lost(e);
                         }
@@ -1074,9 +1080,24 @@ impl Session {
                 // back in front of it so it stays enhanced.
                 log::info!("System default changed to {other}; following it");
                 self.preferred = Some(other.to_string());
+                self.fallback_from = None;
                 self.reassert_default();
             }
             _ => self.reassert_default(),
+        }
+
+        let current_present =
+            is_output_candidate(&self.output) && sinks.iter().any(|s| s.name == self.output);
+        if !current_present
+            && self.fallback_from.is_none()
+            && !self.output.is_empty()
+            && is_output_candidate(&self.output)
+        {
+            log::info!(
+                "Output {} disappeared; remembering it in case it reconnects",
+                self.output
+            );
+            self.fallback_from = Some(self.output.clone());
         }
 
         let current_ok = self
@@ -1086,6 +1107,7 @@ impl Session {
         let want = choose_output(
             &sinks,
             self.preferred.as_deref(),
+            self.fallback_from.as_deref(),
             current_ok.then_some(self.output.as_str()),
             self.original_default.as_deref(),
         );
@@ -1124,6 +1146,11 @@ impl Session {
                 }
                 log::info!("Playing to {sink}");
                 self.output = sink.to_string();
+                if self.fallback_from.as_deref() == Some(sink)
+                    || self.preferred.as_deref() == Some(sink)
+                {
+                    self.fallback_from = None;
+                }
                 self.skip_bytes = 0;
                 self.queue_strikes = 0;
                 self.queue_last_ms = 0;
@@ -1209,17 +1236,20 @@ fn hardware_sinks(sinks: &[SinkEntry]) -> Vec<AudioSink> {
 }
 
 /// Pick the device to play to: the user's choice if it is plugged in, else
-/// the current one, else whatever was the default before CJC Tune, else the
-/// highest-priority device left.
+/// the device we fell back from if it has reconnected, else the current one,
+/// else whatever was the default before CJC Tune, else the highest-priority
+/// device left.
 fn choose_output(
     sinks: &[SinkEntry],
     preferred: Option<&str>,
+    fallback_from: Option<&str>,
     current: Option<&str>,
     original: Option<&str>,
 ) -> Option<String> {
     let usable = |name: &&str| is_output_candidate(name) && sinks.iter().any(|s| s.name == *name);
     preferred
         .filter(usable)
+        .or_else(|| fallback_from.filter(usable))
         .or_else(|| current.filter(usable))
         .or_else(|| original.filter(usable))
         .map(str::to_string)
@@ -1264,6 +1294,7 @@ mod tests {
                 &sinks,
                 Some(VIRTUAL_SINK),
                 Some(VIRTUAL_SINK),
+                Some(VIRTUAL_SINK),
                 Some(VIRTUAL_SINK)
             ),
             None
@@ -1279,23 +1310,71 @@ mod tests {
         ];
         // The user's choice wins while it is plugged in...
         assert_eq!(
-            choose_output(&sinks, Some("headphones"), Some("speakers"), None).as_deref(),
+            choose_output(&sinks, Some("headphones"), None, Some("speakers"), None).as_deref(),
             Some("headphones")
+        );
+        // ...otherwise return to the device we fell back from once it reconnects...
+        assert_eq!(
+            choose_output(
+                &sinks,
+                Some("usb"),
+                Some("speakers"),
+                Some("headphones"),
+                None
+            )
+            .as_deref(),
+            Some("speakers")
         );
         // ...otherwise stay put rather than jumping around...
         assert_eq!(
-            choose_output(&sinks, Some("usb"), Some("headphones"), Some("speakers")).as_deref(),
+            choose_output(&sinks, Some("usb"), None, Some("headphones"), Some("speakers"))
+                .as_deref(),
             Some("headphones")
         );
         // ...then the device that was the default before CJC Tune...
         assert_eq!(
-            choose_output(&sinks, None, None, Some("headphones")).as_deref(),
+            choose_output(&sinks, None, None, None, Some("headphones")).as_deref(),
             Some("headphones")
         );
         // ...then the highest priority device.
         assert_eq!(
-            choose_output(&sinks, None, None, None).as_deref(),
+            choose_output(&sinks, None, None, None, None).as_deref(),
             Some("speakers")
+        );
+    }
+
+    #[test]
+    fn returns_to_disconnected_device_when_it_reconnects() {
+        let without_jieli = [sink(VIRTUAL_SINK, 0), sink("hdmi", 500)];
+        let with_jieli = [
+            sink(VIRTUAL_SINK, 0),
+            sink("hdmi", 500),
+            sink("jieli_usb", 400),
+        ];
+
+        // While jieli_usb is gone, we fall back to hdmi while remembering jieli_usb.
+        assert_eq!(
+            choose_output(&without_jieli, None, Some("jieli_usb"), None, Some("jieli_usb"))
+                .as_deref(),
+            Some("hdmi")
+        );
+        // As soon as jieli_usb reconnects, we switch back even though hdmi is still alive.
+        assert_eq!(
+            choose_output(
+                &with_jieli,
+                None,
+                Some("jieli_usb"),
+                Some("hdmi"),
+                Some("jieli_usb")
+            )
+            .as_deref(),
+            Some("jieli_usb")
+        );
+        // If the user explicitly preferred hdmi, keep hdmi even when jieli_usb is plugged in.
+        assert_eq!(
+            choose_output(&with_jieli, Some("hdmi"), None, Some("hdmi"), Some("jieli_usb"))
+                .as_deref(),
+            Some("hdmi")
         );
     }
 

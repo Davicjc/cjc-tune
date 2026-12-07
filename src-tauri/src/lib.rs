@@ -126,14 +126,19 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let store = Arc::clone(&settings);
+            let machine = settings::machine_key();
+            let initial_output = saved.and_then(|s| s.output_for_machine(&machine));
+            let machine_cb = machine.clone();
             let audio = Router::start(
                 Arc::clone(&engine),
-                saved.and_then(|s| s.output_device),
+                initial_output,
                 move |status| {
                     // A device picked in the system sound settings is followed
                     // and remembered just like one picked in CJC Tune.
                     if status.preferred.is_some() {
-                        store.update(|s| s.output_device = status.preferred.clone());
+                        store.update(|s| {
+                            s.set_output_for_machine(&machine_cb, status.preferred.clone())
+                        });
                     }
                     let _ = handle.emit("audio-status", status);
                 },
